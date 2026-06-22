@@ -4,8 +4,10 @@ import argparse
 import json
 import os
 import random
+import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import List
 
 import psutil
@@ -243,7 +245,40 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--traffic-level", choices=["custom", "low", "medium", "high"], default="custom")
     parser.add_argument("--adaptive-threshold-preset", choices=list(THRESHOLD_PRESETS.keys()), default="local")
     parser.add_argument("--results", default="results/metrics.csv")
+    parser.add_argument("--run-manifest", default=None, help="Path to write a JSON run manifest")
     return parser.parse_args()
+
+def _write_manifest_atomic(manifest: dict, path: str) -> None:
+    """Write manifest atomically using temp file + os.replace."""
+    dir_name = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=dir_name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(manifest, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, path)
+    except BaseException:
+        os.unlink(tmp_path)
+        raise
+
+def _build_initial_manifest(args: argparse.Namespace) -> dict:
+    """Build the initial manifest with status='running'."""
+    return {
+        "schema_version": "1",
+        "run_id": uuid.uuid4().hex,
+        "status": "running",
+        "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "mode": args.mode,
+        "profile": args.profile,
+        "network": args.network,
+        "transport": args.transport,
+        "duration": args.duration,
+        "interval_ms": args.interval_ms,
+        "traffic_level": args.traffic_level,
+        "adaptive_threshold_preset": args.adaptive_threshold_preset,
+        "results_path": args.results,
+    }
+
 
 def build_aws_iot_config(args: argparse.Namespace) -> AwsIotConfig:
     return AwsIotConfig(
@@ -258,18 +293,54 @@ def build_aws_iot_config(args: argparse.Namespace) -> AwsIotConfig:
         ack_timeout_seconds=args.ack_timeout_seconds,
     )
 
+
+def _update_manifest(manifest_path: str, status: str, duration: float, error_type: str = None, error_message: str = None) -> None:
+    """Update an existing manifest on disk with new status and metadata."""
+    data = json.load(open(manifest_path))
+    data["status"] = status
+    data["duration"] = round(duration, 3)
+    data["completed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    if error_type is not None:
+        data["error_type"] = error_type
+    if error_message is not None:
+        data["error_message"] = error_message
+    _write_manifest_atomic(data, manifest_path)
+
+
 if __name__ == "__main__":
     args = parse_args()
-    publisher = AwsIotPublisher(build_aws_iot_config(args)) if args.transport == "aws-iot" else None
-    run_experiment(
-        mode=args.mode,
-        profile_name=args.profile,
-        network_name=args.network,
-        duration_seconds=args.duration,
-        interval_ms=args.interval_ms,
-        results_path=args.results,
-        transport=args.transport,
-        aws_publisher=publisher,
-        traffic_level=args.traffic_level,
-        adaptive_threshold_preset=args.adaptive_threshold_preset,
-    )
+
+    manifest_path = getattr(args, "run_manifest", None)
+    if manifest_path is not None:
+        # Write initial running-state manifest (atomic replace handles stale files).
+        _write_manifest_atomic(_build_initial_manifest(args), manifest_path)
+
+    start_time = time.time()
+    try:
+        publisher = AwsIotPublisher(build_aws_iot_config(args)) if args.transport == "aws-iot" else None
+        run_experiment(
+            mode=args.mode,
+            profile_name=args.profile,
+            network_name=args.network,
+            duration_seconds=args.duration,
+            interval_ms=args.interval_ms,
+            results_path=args.results,
+            transport=args.transport,
+            aws_publisher=publisher,
+            traffic_level=args.traffic_level,
+            adaptive_threshold_preset=args.adaptive_threshold_preset,
+        )
+
+    except BaseException as exc:
+        if manifest_path and os.path.exists(manifest_path):
+            duration = time.time() - start_time
+            _update_manifest(
+                manifest_path, "failed", duration,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+        raise
+
+    if manifest_path:
+        duration = time.time() - start_time
+        _update_manifest(manifest_path, "completed", duration)
